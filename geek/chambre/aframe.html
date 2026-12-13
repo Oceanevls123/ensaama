@@ -690,10 +690,13 @@
     geometry="width: 0.05; height: 0.740; depth: 0.03"
     color="#30251F"></a-box>
 
-  <!-- CAMÉRA -->
-  <a-entity position="0 1.6 -0.8">
-    <a-camera wasd-controls look-controls></a-camera>
-  </a-entity>
+<!-- CAMÉRA (vue 1re personne) -->
+<a-entity id="rig" position="0 0 -1.2">
+  <a-camera position="0 1.6 0"
+            wasd-controls="acceleration: 20"
+            look-controls="pointerLockEnabled: true">
+  </a-camera>
+</a-entity>
 
 </a-scene>
 </body>
