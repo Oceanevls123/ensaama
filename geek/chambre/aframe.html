@@ -1,0 +1,700 @@
+
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Ma chambre VR</title>
+
+  <script src="https://aframe.io/releases/1.8.0/aframe.min.js"></script>
+  <script src="./effects-model.js"></script>
+  <script src="./effects-vertices.js"></script>
+</head>
+<body>
+
+<script>
+(function () {
+  const CYCLE = 60000;
+  const PARTICLE_COUNT = 7000;
+
+  const PALETTE = [
+    0x00fff0, 0x00ff97, 0xff00dc,
+    0x6247ff, 0xffffff, 0xff3d75, 0x00aaff
+  ];
+
+  let scene, particleSystem, particleMaterial, geometry;
+  let models = [];
+  let ready = false;
+  let startTime = 0;
+  let frame = 0;
+
+  let positions, origins, centers, velocities;
+  let randoms, sizes, alphas, colors;
+
+  const clock = new THREE.Clock();
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const mix = (a, b, t) => a + (b - a) * t;
+
+  function smooth(t) {
+    t = clamp(t, 0, 1);
+    return t * t * (3 - 2 * t);
+  }
+
+  // MÉMORISATION DES MATÉRIAUX ET TRANSFORMATIONS
+
+  function collectModels() {
+    document.querySelectorAll('[gltf-model], [obj-model]')
+      .forEach(el => {
+        if (models.some(m => m.el === el)) return;
+
+        const mesh = el.getObject3D('mesh');
+        if (!mesh) return;
+
+        const entries = [];
+
+        mesh.traverse(node => {
+          if (!node.isMesh || !node.material) return;
+
+          const original = node.material;
+          const source = Array.isArray(original)
+            ? original : [original];
+
+          const cloned = source.map(mat => {
+            const copy = mat.clone();
+            copy.transparent = true;
+            return copy;
+          });
+
+          node.material = Array.isArray(original)
+            ? cloned : cloned[0];
+
+          entries.push({
+            node,
+            original,
+            cloned,
+            opacity: source.map(m => m.opacity),
+            transparent: source.map(m => m.transparent),
+            depthWrite: source.map(m => m.depthWrite),
+            color: source.map(m =>
+              m.color ? m.color.clone() : null
+            )
+          });
+        });
+
+        if (entries.length) {
+          models.push({
+            el,
+            mesh,
+            entries,
+            basePosition: el.object3D.position.clone(),
+            baseRotation: el.object3D.rotation.clone()
+          });
+        }
+      });
+  }
+
+  // GLITCH VISUEL DES MODÈLES
+
+  function setModel(model, opacity, glitch, elapsed) {
+    const object = model.el.object3D;
+    const wave = elapsed * 0.045 + models.indexOf(model) * 2.1;
+
+    object.position.set(
+      model.basePosition.x + Math.sin(wave * 2.7) * 0.005 * glitch,
+      model.basePosition.y + Math.sin(wave * 8.1) * 0.002 * glitch,
+      model.basePosition.z + Math.cos(wave * 3.3) * 0.006 * glitch
+    );
+
+    object.rotation.set(
+      model.baseRotation.x + Math.sin(wave * 4) * 0.005 * glitch,
+      model.baseRotation.y + Math.sin(wave * 6.7) * 0.002 * glitch,
+      model.baseRotation.z + Math.cos(wave * 5.3) * 0.006 * glitch
+    );
+
+    const glitchColor = new THREE.Color(
+      PALETTE[Math.floor(Math.random() * PALETTE.length)]
+    );
+
+    let flicker = 1;
+
+    if (glitch > 0.15 && Math.random() < 0.025 * glitch) {
+      flicker = Math.random() < 0.5 ? 0.08 : 0.45;
+    }
+
+    model.entries.forEach(entry => {
+      entry.cloned.forEach((mat, i) => {
+        mat.opacity = entry.opacity[i] * opacity * flicker;
+        mat.transparent = true;
+        mat.depthWrite = opacity * flicker >= 0.99;
+
+        if (mat.color && entry.color[i]) {
+          mat.color.copy(entry.color[i]);
+
+          if (glitch > 0) {
+            mat.color.lerp(glitchColor, glitch * rand(0.1, 0.65));
+          }
+        }
+
+        mat.needsUpdate = true;
+      });
+    });
+  }
+
+  // EXTRACTION DES SOMMETS
+
+  function collectVertices() {
+    const result = [];
+
+    models.forEach(model => {
+      model.mesh.updateWorldMatrix(true, true);
+
+      const center = new THREE.Vector3();
+      model.el.object3D.getWorldPosition(center);
+
+      model.mesh.traverse(node => {
+        if (!node.isMesh || !node.geometry) return;
+
+        const attr = node.geometry.getAttribute('position');
+        if (!attr) return;
+
+        const step = Math.max(1, Math.ceil(attr.count / 1800));
+
+        for (let i = 0; i < attr.count; i += step) {
+          const p = new THREE.Vector3()
+            .fromBufferAttribute(attr, i)
+            .applyMatrix4(node.matrixWorld);
+
+          result.push({ p, center: center.clone() });
+        }
+      });
+    });
+
+    return result;
+  }
+
+  // CRÉATION DES PARTICULES
+
+  function createParticles() {
+    const source = collectVertices();
+    if (!source.length) return false;
+
+    const n = PARTICLE_COUNT;
+
+    positions = new Float32Array(n * 3);
+    origins = new Float32Array(n * 3);
+    centers = new Float32Array(n * 3);
+    velocities = new Float32Array(n * 3);
+    randoms = new Float32Array(n);
+    sizes = new Float32Array(n);
+    alphas = new Float32Array(n);
+    colors = new Float32Array(n * 3);
+
+    for (let i = 0; i < n; i++) {
+      const sample = source[Math.floor(Math.random() * source.length)];
+      const p = sample.p;
+      const c = sample.center;
+      const k = i * 3;
+
+      origins[k] = positions[k] = p.x;
+      origins[k + 1] = positions[k + 1] = p.y;
+      origins[k + 2] = positions[k + 2] = p.z;
+
+      centers[k] = c.x;
+      centers[k + 1] = c.y;
+      centers[k + 2] = c.z;
+
+      const direction = p.clone().sub(c);
+
+      if (direction.lengthSq() < 0.0001) {
+        direction.set(rand(-1, 1), rand(-1, 1), rand(-1, 1));
+      }
+
+      direction.normalize();
+      direction.add(new THREE.Vector3(
+        rand(-0.9, 0.9),
+        rand(-0.9, 0.9),
+        rand(-0.9, 0.9)
+      )).normalize();
+
+      const speed = rand(0.45, 1.35);
+
+      velocities[k] = direction.x * speed;
+      velocities[k + 1] = direction.y * speed;
+      velocities[k + 2] = direction.z * speed;
+
+      randoms[i] = Math.random() * Math.PI * 2;
+      sizes[i] = rand(2, 7);
+      alphas[i] = rand(0.12, 1);
+
+      const col = new THREE.Color(
+        PALETTE[Math.floor(Math.random() * PALETTE.length)]
+      );
+
+      colors[k] = col.r;
+      colors[k + 1] = col.g;
+      colors[k + 2] = col.b;
+    }
+
+    geometry = new THREE.BufferGeometry();
+
+    geometry.setAttribute(
+      'position', new THREE.BufferAttribute(positions, 3)
+    );
+    geometry.setAttribute(
+      'aSize', new THREE.BufferAttribute(sizes, 1)
+    );
+    geometry.setAttribute(
+      'aAlpha', new THREE.BufferAttribute(alphas, 1)
+    );
+    geometry.setAttribute(
+      'aColor', new THREE.BufferAttribute(colors, 3)
+    );
+
+    particleMaterial = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uOpacity: { value: 0 }
+      },
+
+      vertexShader: `
+        attribute float aSize;
+        attribute float aAlpha;
+        attribute vec3 aColor;
+
+        varying float vAlpha;
+        varying vec3 vColor;
+
+        void main() {
+          vec4 mvPosition = modelViewMatrix *
+            vec4(position, 1.0);
+
+          gl_Position = projectionMatrix * mvPosition;
+
+          gl_PointSize = clamp(
+            aSize * (1.8 / max(0.2, -mvPosition.z)),
+            1.0, 12.0
+          );
+
+          vAlpha = aAlpha;
+          vColor = aColor;
+        }
+      `,
+
+      fragmentShader: `
+        uniform float uOpacity;
+        varying float vAlpha;
+        varying vec3 vColor;
+
+        void main() {
+          vec2 p = gl_PointCoord - vec2(0.5);
+          float d = length(p);
+
+          if (d > 0.5) discard;
+
+          float glow = 1.0 - smoothstep(0.08, 0.5, d);
+
+          gl_FragColor = vec4(
+            vColor,
+            glow * vAlpha * uOpacity
+          );
+        }
+      `
+    });
+
+    particleSystem = new THREE.Points(geometry, particleMaterial);
+    particleSystem.frustumCulled = false;
+    particleSystem.renderOrder = 1000;
+
+    scene.object3D.add(particleSystem);
+
+    return true;
+  }
+
+  // EXPLOSION, VIBRATIONS ET COULEURS
+
+  function updateParticles(elapsed, delta) {
+    if (!particleSystem) return;
+
+    let opacity = 0;
+
+    if (elapsed >= 12000 && elapsed < 16000) {
+      opacity = smooth((elapsed - 12000) / 400);
+    } else if (elapsed >= 16000 && elapsed < 40000) {
+      opacity = 1;
+    } else if (elapsed >= 40000) {
+      opacity = 1 - smooth((elapsed - 40000) / 9000);
+    }
+
+    particleMaterial.uniforms.uOpacity.value = opacity;
+
+    const explosion = clamp((elapsed - 12000) / 4000, 0, 1);
+    const drifting = elapsed >= 16000 && elapsed < 40000;
+    const time = elapsed / 1000;
+
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+      const k = i * 3;
+      const phase = randoms[i];
+
+      if (elapsed < 12000) {
+        positions[k] = origins[k];
+        positions[k + 1] = origins[k + 1];
+        positions[k + 2] = origins[k + 2];
+
+      } else if (elapsed < 16000) {
+        const burst = smooth(explosion);
+        const pulse = 1 + Math.sin(time * 17 + phase) * 0.08;
+
+        positions[k] = origins[k] +
+          velocities[k] * burst * 2 * pulse;
+
+        positions[k + 1] = origins[k + 1] +
+          velocities[k + 1] * burst * 2 * pulse;
+
+        positions[k + 2] = origins[k + 2] +
+          velocities[k + 2] * burst * 2 * pulse;
+
+      } else if (drifting) {
+        const wobble = 0.12;
+        const damping = Math.pow(0.12, delta);
+
+        velocities[k] *= damping;
+        velocities[k + 1] *= damping;
+        velocities[k + 2] *= damping;
+
+        positions[k] += velocities[k] * delta +
+          Math.sin(time * 8 + phase) * wobble * delta;
+
+        positions[k + 1] += velocities[k + 1] * delta +
+          Math.cos(time * 10 + phase) * wobble * delta;
+
+        positions[k + 2] += velocities[k + 2] * delta +
+          Math.sin(time * 7 + phase * 2) * wobble * delta;
+
+        // Zone de mouvement limitée autour de chaque modèle.
+        const dx = positions[k] - centers[k];
+        const dy = positions[k + 1] - centers[k + 1];
+        const dz = positions[k + 2] - centers[k + 2];
+
+        const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        const limit = 0.72;
+
+        if (distance > limit) {
+          const factor = limit / distance;
+
+          positions[k] = centers[k] + dx * factor;
+          positions[k + 1] = centers[k + 1] + dy * factor;
+          positions[k + 2] = centers[k + 2] + dz * factor;
+
+          velocities[k] *= -0.65;
+          velocities[k + 1] *= -0.65;
+          velocities[k + 2] *= -0.65;
+        }
+
+      } else {
+        // Les particules reviennent vers les objets, sans boule centrale.
+        const p = smooth((elapsed - 40000) / 10000);
+        const follow = Math.min(1, delta * (1.5 + p * 4));
+
+        positions[k] = mix(positions[k], origins[k], follow);
+        positions[k + 1] = mix(positions[k + 1], origins[k + 1], follow);
+        positions[k + 2] = mix(positions[k + 2], origins[k + 2], follow);
+      }
+    }
+
+    // Scintillements de couleurs.
+    if (frame % 4 === 0 && elapsed >= 12000 && elapsed < 52000) {
+      for (let i = 0; i < PARTICLE_COUNT; i++) {
+        if (Math.random() > 0.09) continue;
+
+        const k = i * 3;
+        const col = new THREE.Color(
+          PALETTE[Math.floor(Math.random() * PALETTE.length)]
+        );
+
+        colors[k] = col.r;
+        colors[k + 1] = col.g;
+        colors[k + 2] = col.b;
+      }
+
+      geometry.attributes.aColor.needsUpdate = true;
+    }
+
+    geometry.attributes.position.needsUpdate = true;
+  }
+
+  // PROPAGATION DU GLITCH ET RECONSTRUCTION
+
+  function updateModels(elapsed) {
+    const count = Math.max(1, models.length);
+
+    models.forEach((model, index) => {
+      const delay = index / count * 4500;
+      let opacity = 1;
+      let glitch = 0;
+
+      if (elapsed < 12000) {
+        // Le glitch commence dès le début et se propage.
+        glitch = smooth((elapsed - delay) / 5000);
+
+        if (
+          elapsed > delay + 1500 &&
+          Math.random() < 0.035 * glitch
+        ) {
+          glitch = Math.min(1, glitch + 0.55);
+        }
+
+      } else if (elapsed < 16000) {
+        opacity = 0;
+        glitch = 1;
+
+      } else if (elapsed < 40000) {
+        opacity = 0;
+        glitch = 0;
+
+      } else {
+        const p = clamp((elapsed - 40000 - delay) / 8500, 0, 1);
+
+        opacity = smooth(p);
+        glitch = 1;
+
+        if (p > 0 && Math.random() < 0.07 * (1 - p * 0.45)) {
+          opacity *= Math.random() < 0.5 ? 0.12 : 0.55;
+        }
+      }
+
+      setModel(model, opacity, glitch, elapsed);
+    });
+  }
+
+  // BOUCLE PRINCIPALE : CYCLE DE 60 SECONDES
+
+  function animate() {
+    requestAnimationFrame(animate);
+
+    if (!ready) return;
+
+    const delta = Math.min(clock.getDelta(), 0.05);
+    const elapsed = (performance.now() - startTime) % CYCLE;
+
+    if (elapsed < 50) {
+      for (let i = 0; i < PARTICLE_COUNT; i++) {
+        const k = i * 3;
+
+        positions[k] = origins[k];
+        positions[k + 1] = origins[k + 1];
+        positions[k + 2] = origins[k + 2];
+      }
+
+      geometry.attributes.position.needsUpdate = true;
+    }
+
+    frame++;
+    updateParticles(elapsed, delta);
+    updateModels(elapsed);
+  }
+
+  // INITIALISATION APRÈS CHARGEMENT DES MODÈLES
+
+  function init() {
+    scene = document.querySelector('a-scene');
+
+    if (!scene || !scene.hasLoaded) {
+      if (scene) {
+        scene.addEventListener('loaded', init, { once: true });
+      }
+      return;
+    }
+
+    const entities = Array.from(
+      document.querySelectorAll('[gltf-model], [obj-model]')
+    );
+
+    let attempts = 0;
+
+    function waitForModels() {
+      collectModels();
+      attempts++;
+
+      const loaded = entities.every(el =>
+        !!el.getObject3D('mesh')
+      );
+
+      if (!loaded && attempts < 200) {
+        setTimeout(waitForModels, 100);
+        return;
+      }
+
+      if (!models.length || !createParticles()) {
+        console.error('Glitch : aucun modèle 3D exploitable.');
+        return;
+      }
+
+      startTime = performance.now();
+      ready = true;
+
+      console.log(
+        'Animation glitch active : ' + models.length +
+        ' modèles, ' + PARTICLE_COUNT + ' particules.'
+      );
+    }
+
+    waitForModels();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init, { once: true });
+  } else {
+    init();
+  }
+
+  animate();
+})();
+</script>
+
+<a-scene>
+  <!-- CIEL -->
+  <a-sky color="#000016"></a-sky>
+
+  <!-- RESSOURCES -->
+  <a-assets timeout="15000">
+    <img id="texture-sol" src="./textures/texturesol.jpg">
+
+    <a-asset-item id="modele-desk"
+      src="./models/90s_desktop_pc_-_psx.glb"></a-asset-item>
+
+    <a-asset-item id="modele-tv2"
+      src="./models/crt-tv.glb"></a-asset-item>
+
+    <a-asset-item id="modele-pc3"
+      src="./models/pcs_and_pc_parts_mini_asset_pack.glb"></a-asset-item>
+
+    <a-asset-item id="modele-pc2"
+      src="./models/low_poly_pc_cable.glb"></a-asset-item>
+
+    <a-asset-item id="modele-pc4"
+      src="./models/retro-computer.glb"></a-asset-item>
+
+    <a-asset-item id="modele-television"
+      src="./models/crt-tv.glb"></a-asset-item>
+  </a-assets>
+
+  <!-- LUMIÈRES -->
+  <a-entity position="-0.498 1.179 -0.572"
+    light="angle: 57.48; color: #00f2ff; decay: 0.34; distance: 3.91; intensity: 1.02; penumbra: 0.06; type: spot"
+    scale="0.76 1 1"></a-entity>
+
+  <a-entity position="0.307 1.341 -3.045"
+    light="color: #004aff; decay: 1.12; distance: 3.29; intensity: 1.3; type: point"></a-entity>
+
+  <a-entity position="0.631 1.706 -1.57"
+    light="color: #00ff97; decay: 2.99; distance: 3.02; intensity: 2.58; type: point"></a-entity>
+
+  <a-entity position="0.737 2.019 -2.103"
+    light="angle: 56.2; color: #d8fc00; decay: 2.08; distance: 2.8; intensity: 3.86; penumbra: 0.07; type: spot"></a-entity>
+
+  <!-- SOL -->
+  <a-box position="0 -0.05 -2"
+    width="4" height="0.1" depth="4"
+    material="src: #texture-sol; repeat: 2 2; roughness: 1"></a-box>
+
+  <!-- MURS -->
+  <a-box position="0 1 -4" width="4" height="2" depth="0.1"
+    material="color: #EDEDED; roughness: 1"></a-box>
+
+  <a-box position="-2 1 -2" width="0.1" height="2" depth="4"
+    material="color: #EDEDED; roughness: 1"></a-box>
+
+  <a-box position="2 1 -2" width="0.1" height="2" depth="4"
+    material="color: #EDEDED; roughness: 1"></a-box>
+
+  <a-box position="0 1 0" width="4" height="2" depth="0.1"
+    material="color: #EDEDED; roughness: 1"></a-box>
+
+  <!-- BUREAU 3D -->
+  <a-entity id="bureau" gltf-model="#modele-desk"
+    position="-0.038 0.85 -2.428" scale="0.11 0.13 0.16"></a-entity>
+
+  <!-- TÉLÉVISION PRINCIPALE -->
+  <a-entity id="tv-principale" gltf-model="#modele-tv2"
+    position="0.081 1.194 -2.481"
+    rotation="0 -14.96 2.71" scale="0.13 0.13 0.13"
+    model-wireframe="color: #00ff97"
+    vertices="radius: 0.067; color: #00ff97; opacity: 0.15; ratio: 1"
+    vertices-glitch="amplitude: 0.1; duration: 800; frequency: 60"
+    vertices-corrupt="percentage: 0.08; amplitude: 0.1"
+    vertices-scatter="duration: 3000; height: 1; spread: 0.7; destroy: false"></a-entity>
+
+  <!-- DEUXIÈME TÉLÉVISION -->
+  <a-entity id="bureau-2" gltf-model="#modele-tv2"
+    position="-0.584 0.887 -2.313"
+    rotation="0 11.91 2.71" scale="0.13 0.13 0.13"
+    model-reboot="duration: 2000; frequency: 8; slowdown: true; attempts: 3"></a-entity>
+
+  <!-- AUTRE TÉLÉVISION -->
+  <a-entity id="bureau-4" gltf-model="#modele-tv2"
+    position="-1.061 0.871 -3.439"
+    rotation="-11.9175 28.7052 90.7565"
+    scale="0.13 0.13 0.13"></a-entity>
+
+  <!-- CÂBLES -->
+  <a-entity id="cable-1" gltf-model="#modele-pc2"
+    position="-1.178 0.033 -2.481"
+    rotation="0 -14.96 2.71" scale="0.47 0.15 0.38"></a-entity>
+
+  <a-entity id="cable-2" gltf-model="#modele-pc2"
+    position="-1.178 0.033 -2.481"
+    rotation="0 -14.96 2.71" scale="0.47 0.15 0.38"></a-entity>
+
+  <a-entity id="cable-3" gltf-model="#modele-pc2"
+    position="0.947 0.061 -3.309"
+    rotation="0 166.7307 2.6929" scale="0.62 0.2 0.38"></a-entity>
+
+  <a-entity id="cable-4" gltf-model="#modele-pc2"
+    position="0.947 0.061 -1.11"
+    rotation="0 166.7307 2.6929" scale="0.62 0.2 0.38"></a-entity>
+
+  <!-- PIÈCES INFORMATIQUES -->
+  <a-entity id="pc-pieces" gltf-model="#modele-pc3"
+    position="-0.683 0.061 -2.208"
+    rotation="0 -64.9161 2.6929"
+    scale="0.16 0.16 0.26"></a-entity>
+
+  <!-- ORDINATEUR RÉTRO -->
+  <a-entity id="television-retro" gltf-model="#modele-television"
+    position="1.177 0.603 -3.424"
+    rotation="0 -21.8297 2.6929"
+    scale="-0.11 0.11 0.09"></a-entity>
+
+  <!-- PLATEAU DU BUREAU -->
+  <a-box position="0 0.8 -2.378"
+    width="1.4" height="0.08" depth="0.7"
+    color="#593923" scale="1.22 0.7 0.95"></a-box>
+
+  <!-- PIEDS DU BUREAU -->
+  <a-box position="0.806 0.429 -2.683"
+    geometry="width: 0.05; height: 0.740; depth: 0.03"
+    color="#30251F"></a-box>
+
+  <a-box position="-0.752 0.429 -2.705"
+    geometry="width: 0.05; height: 0.740; depth: 0.03"
+    color="#30251F"></a-box>
+
+  <a-box position="-0.752 0.429 -2.107"
+    geometry="width: 0.05; height: 0.740; depth: 0.03"
+    color="#30251F"></a-box>
+
+  <a-box position="0.804 0.429 -2.11"
+    geometry="width: 0.05; height: 0.740; depth: 0.03"
+    color="#30251F"></a-box>
+
+  <!-- CAMÉRA -->
+  <a-entity position="0 1.6 -0.8">
+    <a-camera wasd-controls look-controls></a-camera>
+  </a-entity>
+
+</a-scene>
+</body>
+</html>
