@@ -5,4 +5,4 @@
 ### AFRRAME
 
 * [labyrinthe](./labyrinthe/aframe.html)
-* [WHATAMESS](geek/chambre/aframe.html)
+* [WHATAMESS](./geek/chambre/aframe.html)
